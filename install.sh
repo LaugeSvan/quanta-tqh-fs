@@ -11,8 +11,6 @@ set -euo pipefail
 #
 # Known-good udev-hid-bpf revision:
 #   481dd20
-#
-# This script builds and installs only the Quanta HID-BPF fix.
 
 UPSTREAM_REPO="https://gitlab.freedesktop.org/libevdev/udev-hid-bpf.git"
 UPSTREAM_COMMIT="481dd20"
@@ -26,34 +24,47 @@ BUILDDIR="$SRCDIR/builddir"
 
 die()
 {
-    echo
-    echo "ERROR: $*" >&2
+    printf '\nERROR: %s\n' "$*" >&2
     exit 1
 }
 
 log()
 {
-    echo
-    echo "==> $*"
+    printf '\n==> %s\n' "$*"
 }
 
 if [[ "$EUID" -eq 0 ]]; then
     die "Do not run this script with sudo. Run it normally; it will use sudo when needed."
 fi
 
-if ! command -v sudo >/dev/null 2>&1; then
-    die "sudo is required."
-fi
+command -v sudo >/dev/null 2>&1 || die "sudo is required."
+command -v udevadm >/dev/null 2>&1 || die "udevadm was not found. This installer requires a systemd/udev based Linux system."
 
-if ! command -v apt-get >/dev/null 2>&1; then
-    die "This installer currently supports Debian/Ubuntu systems using apt."
-fi
+install_dependencies()
+{
+    log "Installing build dependencies"
 
-if ! command -v git >/dev/null 2>&1; then
-    log "Installing git"
-    sudo apt-get update
-    sudo apt-get install -y git
-fi
+    if command -v apt-get >/dev/null 2>&1; then
+        sudo apt-get update
+        sudo apt-get install -y \
+            bpftool clang cargo git libbpf-dev libelf-dev libudev-dev \
+            llvm meson ninja-build pkg-config rustc
+    elif command -v dnf >/dev/null 2>&1; then
+        sudo dnf install -y \
+            bpftool clang cargo elfutils-libelf-devel git libbpf-devel \
+            libudev-devel llvm meson ninja-build pkgconf-pkg-config rust
+    elif command -v pacman >/dev/null 2>&1; then
+        sudo pacman -S --needed --noconfirm \
+            bpftool clang git libbpf libelf llvm meson ninja pkgconf rust
+    elif command -v zypper >/dev/null 2>&1; then
+        sudo zypper --non-interactive refresh
+        sudo zypper --non-interactive install \
+            bpftool clang cargo git libbpf-devel libelf-devel libudev-devel \
+            llvm meson ninja pkg-config rust
+    else
+        die "No supported package manager found. Supported systems use apt, dnf, pacman, or zypper. On immutable systems, build dependencies must be provided separately."
+    fi
+}
 
 log "Checking for the Quanta HID-TQH-FS"
 
@@ -62,49 +73,35 @@ if compgen -G "/sys/bus/hid/devices/*:0408:3027.*" >/dev/null; then
 else
     echo
     echo "WARNING: Quanta HID-TQH-FS (0408:3027) was not detected."
-    echo
-    echo "The installer will continue because the device may simply be"
-    echo "disabled, disconnected, or not yet enumerated."
-    echo
+    echo "The installer will continue because the device may be disconnected"
+    echo "or not yet enumerated."
 fi
 
 log "Checking kernel HID-BPF support"
 
 KERNEL_CONFIG="/boot/config-$(uname -r)"
-
 if [[ -r "$KERNEL_CONFIG" ]]; then
-    if ! grep -q '^CONFIG_HID_BPF=y' "$KERNEL_CONFIG"; then
+    grep -q '^CONFIG_HID_BPF=y$' "$KERNEL_CONFIG" ||
         die "Kernel $(uname -r) does not have CONFIG_HID_BPF=y."
-    fi
-
     echo "CONFIG_HID_BPF=y"
 else
     echo "Could not read $KERNEL_CONFIG."
     echo "Continuing; the BPF loader will report any kernel incompatibility."
 fi
 
-log "Installing build dependencies"
+install_dependencies
 
-sudo apt-get update
-
-sudo apt-get install -y \
-    cargo \
-    clang \
-    bpftool \
-    git \
-    libbpf-dev \
-    libelf-dev \
-    libudev-dev \
-    meson \
-    ninja-build \
-    pkg-config \
-    rustc
+for tool in git meson ninja clang bpftool cargo rustc pkg-config; do
+    command -v "$tool" >/dev/null 2>&1 || die "Required build tool '$tool' is still unavailable after installing dependencies."
+done
 
 log "Preparing udev-hid-bpf source"
-
 mkdir -p "$WORKDIR"
 
 if [[ ! -d "$SRCDIR/.git" ]]; then
+    if [[ -e "$SRCDIR" ]]; then
+        die "$SRCDIR exists but is not a Git repository. Remove it and run the installer again."
+    fi
     git clone "$UPSTREAM_REPO" "$SRCDIR"
 else
     git -C "$SRCDIR" fetch --all --tags
@@ -116,46 +113,21 @@ echo "Using udev-hid-bpf commit:"
 git -C "$SRCDIR" log -1 --oneline
 
 SOURCE_PATH="$SRCDIR/src/bpf/testing/$BPF_SOURCE"
+[[ -f "$SOURCE_PATH" ]] || die "The expected Quanta HID-BPF source was not found at $SOURCE_PATH. The pinned upstream revision may no longer contain the expected source."
 
-if [[ ! -f "$SOURCE_PATH" ]]; then
-    die "The expected Quanta HID-BPF source was not found:
-
-$SOURCE_PATH
-
-The upstream source has changed. The installer will not silently use
-a different version of the fix."
-fi
-
-log "Configuring the build"
-
-# Start from a clean build directory so an old Meson configuration
-# cannot accidentally affect the result.
+log "Configuring a clean build"
 rm -rf "$BUILDDIR"
-
-meson setup "$BUILDDIR"
-
-log "Building udev-hid-bpf"
-
+meson setup "$BUILDDIR" -Dbpfs=testing
 meson compile -C "$BUILDDIR"
 
 BPF_OBJECT="$BUILDDIR/src/bpf/$BPF_NAME"
-
-if [[ ! -f "$BPF_OBJECT" ]]; then
-    die "The build completed, but the expected BPF object was not produced:
-
-$BPF_OBJECT"
-fi
+[[ -s "$BPF_OBJECT" ]] || die "The build did not produce the expected BPF object: $BPF_OBJECT"
 
 log "Inspecting the BPF object"
-
 "$BUILDDIR/udev-hid-bpf" inspect "$BPF_OBJECT"
 
 log "Installing the Quanta HID-BPF fix"
-
-sudo "$BUILDDIR/udev-hid-bpf" install \
-    --install-exe \
-    "$BPF_OBJECT"
-
+sudo "$BUILDDIR/udev-hid-bpf" install --install-exe "$BPF_OBJECT"
 sudo udevadm control --reload
 
 echo
@@ -163,20 +135,8 @@ echo "============================================================"
 echo " Quanta HID-TQH-FS touchscreen fix installed successfully"
 echo "============================================================"
 echo
-echo "Device:"
-echo "  Quanta HID-TQH-FS"
-echo "  USB VID:PID 0408:3027"
+echo "Device: Quanta HID-TQH-FS (USB VID:PID 0408:3027)"
+echo "BPF:    /etc/udev-hid-bpf/$BPF_NAME"
+echo "Rule:   /etc/udev/rules.d/99-hid-bpf-0010-Quanta__HID-TQH-FS.rules"
 echo
-echo "Installed BPF:"
-echo "  /etc/udev-hid-bpf/$BPF_NAME"
-echo
-echo "Installed udev rule:"
-echo "  /etc/udev/rules.d/99-hid-bpf-0010-Quanta__HID-TQH-FS.rules"
-echo
-echo "Next step:"
-echo
-echo "  sudo reboot"
-echo
-echo "After reboot, hold a finger on the touchscreen for 10+ seconds"
-echo "and move it around to verify that the contact remains active."
-echo
+echo "Reboot to load the fix."
