@@ -19,7 +19,7 @@
 #define CONTACT_TIP_SWITCH 0x01
 
 HID_BPF_CONFIG(
-    HID_DEVICE(BUS_USB, HID_GROUP_MULTITOUCH,
+    HID_DEVICE(BUS_USB, HID_GROUP_MULTITOUCH_WIN_8,
                VID_QUANTA, PID_TQH_FS)
 );
 
@@ -53,15 +53,12 @@ int probe(struct hid_bpf_probe_args *ctx)
  * the active tracking IDs prematurely.
  */
 SEC(HID_BPF_DEVICE_EVENT)
-int BPF_PROG(quanta_touch_filter, struct hid_bpf_ctx *ctx)
+int BPF_PROG(quanta_touch_filter, struct hid_bpf_ctx *hid_ctx)
 {
     __u8 *data;
     __u32 active_contacts = 0;
 
-    if (ctx->size != REPORT_SIZE_TOUCH)
-        return 0;
-
-    data = hid_bpf_get_data(ctx, 0, REPORT_SIZE_TOUCH);
+    data = hid_bpf_get_data(hid_ctx, 0, REPORT_SIZE_TOUCH);
 
     if (!data)
         return 0;
