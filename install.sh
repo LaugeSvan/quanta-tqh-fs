@@ -151,4 +151,4 @@ echo
 echo "Device: USB 0408:3027"
 echo "BPF:    /etc/udev-hid-bpf/$BPF_NAME"
 echo
-echo "Reboot to ensure the fix is loaded."
+echo "Enable an on-screen keyboard and reboot to ensure the fix is loaded."
